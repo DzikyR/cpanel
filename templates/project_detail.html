@@ -1,0 +1,159 @@
+{% extends "base.html" %}{% block title %}Proyek · {{ domain }}{% endblock %}{% block content %}
+<p><a href="/projects">← Deploy Proyek</a></p>
+{% macro copybtn(id) %}<button type="button" class="btn-sm btn-gray" onclick="var e=document.getElementById('{{ id }}'),b=this;(navigator.clipboard?navigator.clipboard.writeText(e.textContent):Promise.reject()).then(function(){b.textContent='Tersalin ✓'},function(){var r=document.createRange();r.selectNodeContents(e);var s=getSelection();s.removeAllRanges();s.addRange(r);document.execCommand('copy');})">📋 Salin</button>{% endmacro %}
+
+{% if p.status == 'draft' %}
+{# ================= langkah 2: ambil kode, deteksi, konfirmasi ================= #}
+{% if fetching %}
+<div class="card"><h2>⏳ Mengambil kode dari GitHub…</h2><p class="muted">Halaman ini diperbarui otomatis.</p><pre>{{ git_log or 'Memulai…' }}</pre></div>
+{% elif not has_files %}
+<div class="card" style="border-color:var(--err)"><h2>Folder proyek masih kosong</h2>
+{% if p.source == 'git' %}
+<p>Kode belum berhasil diambil. Repo privat? Tambahkan Deploy Key di bawah ke GitHub (<b>Settings → Deploy keys</b>){% if keys_url %} · <a href="{{ keys_url }}" target="_blank">buka halaman Add deploy key ↗</a>{% endif %}, lalu klik Coba lagi.</p>
+<pre style="white-space:pre-wrap;word-break:break-all" id="pubkey">{{ pubkey }}</pre>{{ copybtn('pubkey') }}
+<form method="post" class="row" style="margin-top:10px"><input type="hidden" name="csrf" value="{{ csrf }}"><button name="action" value="fetch" class="btn-green">🔄 Coba lagi</button></form>
+{% if git_log %}<details open><summary>Log Git</summary><pre>{{ git_log }}</pre></details>{% endif %}
+{% elif p.source == 'zip' %}
+<form method="post" enctype="multipart/form-data" class="row"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="action" value="upload">
+<input type="file" name="zip" accept=".zip" required><button>Unggah ZIP</button></form>
+{% else %}<p>Folder <code>{{ p.dir }}</code> kosong. Isi lewat <a href="/files?p={{ rel_dir|urlencode }}">File Manager</a>, lalu muat ulang halaman ini.</p>{% endif %}
+</div>
+{% else %}
+<div class="card" id="deteksi"><h2>🔍 Hasil Deteksi</h2>
+<table class="form">
+<tr><td class="muted" style="width:170px">Terdeteksi</td><td>{% if det.type %}<b>{{ det.label }}</b> <span class="muted">({{ types[det.type] }})</span>{% else %}<b>Tidak dikenali</b>{% endif %}
+{% if det.evidence %}<div class="muted">dari: {{ det.evidence|join(', ') }}</div>{% endif %}</td></tr>
+<tr><td class="muted">Folder</td><td><code>{{ p.dir }}</code>
+<form method="post" class="row" style="margin-top:6px"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="action" value="subdir">
+<span class="muted">subfolder aplikasi:</span><input name="subdir" value="{{ p.subdir }}" placeholder="(kosong = root)" style="width:180px"><button class="btn-sm btn-gray">Deteksi ulang</button></form>
+{% if candidates %}<div class="muted" style="margin-top:6px">Proyek ditemukan di subfolder:
+{% for name, label in candidates %}<form method="post" class="inline"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="action" value="subdir"><input type="hidden" name="subdir" value="{{ (p.subdir ~ '/' if p.subdir else '') ~ name }}"><button class="btn-sm btn-gray">{{ name }}/ — {{ label }}</button></form> {% endfor %}</div>{% endif %}
+</td></tr>
+{% for w in det.warnings %}<tr><td></td><td><div class="flash error" style="margin:0">⚠ {{ w }}</div></td></tr>{% endfor %}
+</table>
+
+<form method="post" id="confirm"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="action" value="confirm">
+<h2 style="margin-top:16px">Konfirmasi</h2>
+<table class="form">
+<tr><td class="muted" style="width:170px">Jenis proyek</td><td><select name="type" onchange="typeSync()">
+{% for k, label in types.items() if k != 'custom' %}<option value="{{ k }}" {{ 'selected' if k == det.type }} {{ 'disabled' if k not in deployable }}>{{ label }}{{ ' (tahap 2)' if k not in deployable }}</option>{% endfor %}
+</select>{% if det.type %} <span class="muted">ganti bila deteksi keliru</span>{% endif %}</td></tr>
+<tr data-for="php static"><td class="muted">Folder publik</td><td><input name="root" value="{{ det.root }}" style="width:180px"><span class="muted"> relatif terhadap folder proyek (<code>.</code> = folder itu sendiri). Laravel & CodeIgniter 4 selalu <code>public</code>.</span></td></tr>
+<tr data-for="php laravel ci4 ci3 node"><td class="muted">Database</td><td><select name="db">
+<option value="">tidak perlu</option><option value="mysql" {{ 'selected' if det.db == 'mysql' }}>MySQL / MariaDB</option>
+{% if pg_on %}<option value="pgsql" {{ 'selected' if det.db == 'pgsql' }}>PostgreSQL</option>{% endif %}</select>
+<span class="muted">{% if det.db %}terdeteksi kebutuhan {{ 'PostgreSQL' if det.db == 'pgsql' else 'MySQL' }}{% else %}tidak terdeteksi kebutuhan database{% endif %}; dibuat otomatis &amp; kredensial diisi ke konfigurasi</span></td></tr>
+<tr data-for="{{ needs_node|join(' ') }}"><td class="muted">Versi Node.js</td><td><select name="node_version">{% for k, label in runtimes %}<option value="{{ k }}">{{ label }}</option>{% endfor %}</select>
+{% if det.node_engines %}<span class="muted"> package.json meminta Node <code>{{ det.node_engines }}</code></span>{% endif %} <a class="muted" href="/projects#versi">+ versi lain</a></td></tr>
+<tr data-for="node"><td class="muted">Perintah start</td><td><input name="start" value="{{ det.start or '' }}" placeholder="otomatis" style="min-width:320px;font-family:ui-monospace,monospace"><div class="muted">Aplikasi wajib mendengarkan <code>process.env.PORT</code>.</div></td></tr>
+<tr data-for="node spa"><td class="muted">Environment</td><td><textarea name="env" rows="3" style="width:100%;max-width:520px;font-family:ui-monospace,monospace" placeholder="KEY=VALUE per baris (opsional)"></textarea>
+<div class="muted" data-for="node">Variabel dari <code>.env.example</code> (URL, secret, database) diisi otomatis; yang di sini menimpa.</div>
+<div class="muted" data-for="spa">Dipakai saat build, mis. <code>VITE_API_URL=https://api.tokoku.test</code>.</div></td></tr>
+</table>
+{% if plan %}<p class="muted" style="margin-bottom:4px">Rencana deploy ({{ types[det.type] }}):</p><ol style="margin-top:0">{% for s in plan %}<li>{{ s }}</li>{% endfor %}</ol>{% endif %}
+<div class="row"><button class="btn-green" {{ 'disabled' if not det.deployable and det.type }}>🚀 Deploy</button></div></form>
+</div>
+{% endif %}
+<div class="card"><form method="post" onsubmit="return confirm('Batalkan proyek {{ domain }}?{{ ' Website & file yang baru dibuat ikut dihapus.' if p.new_site }}')"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="action" value="cancel">
+<button class="btn-sm btn-red">Batalkan</button> <span class="muted">{{ 'Website baru, kode yang diambil, dan pengaturannya dihapus.' if p.new_site else 'Kode yang diambil dihapus; website tetap ada.' }}</span></form></div>
+<script>
+function typeSync(){var t=document.querySelector('[name=type]').value;
+document.querySelectorAll('[data-for]').forEach(function(e){e.hidden=e.dataset.for.split(' ').indexOf(t)<0;});}
+if(document.querySelector('[name=type]'))typeSync();
+</script>
+{% if fetching %}<script>setTimeout(function(){location.reload()},3000);</script>{% endif %}
+
+{% else %}
+{# ================= proyek berjalan ================= #}
+{% if public == false %}<div class="flash error">🌐 {{ domain }} belum bisa diakses dari internet (belum dipublikasikan di Cloudflare).
+<form method="post" class="inline"><input type="hidden" name="csrf" value="{{ csrf }}"><button name="action" value="publish" class="btn-sm btn-green">Publikasikan sekarang</button></form></div>{% endif %}
+<div class="card"><h2>{{ types[p.type] }}{% if p.detected and p.detected != types[p.type] %} <span class="muted">· {{ p.detected }}</span>{% endif %}</h2>
+<table class="form">
+<tr><td class="muted" style="width:170px">Website</td><td><a href="{{ url }}" target="_blank">{{ url }}</a>{% if public %} <span class="badge on">🌍 Online</span>{% endif %}</td></tr>
+<tr><td class="muted">Folder</td><td><a href="/files?p={{ rel_dir|urlencode }}"><code>{{ p.dir }}</code></a>{% if p.type not in ('node',) and p.root and p.root != '.' %} <span class="muted">· publik: <code>{{ p.root }}/</code></span>{% endif %}</td></tr>
+<tr><td class="muted">Sumber</td><td>{% if g %}⎇ <code>{{ g.repo }}</code> · <code>{{ g.branch }}</code>{% elif p.source == 'zip' %}🗜 ZIP unggahan{% else %}📁 folder server{% endif %}</td></tr>
+{% if svc %}<tr><td class="muted">Service</td><td><span class="badge {{ svc.state }}">{{ svc.state }}</span> <span class="muted">{{ svc.sub }} · port {{ n.port }}</span></td></tr>{% endif %}
+<tr><td class="muted">Deploy terakhir</td><td>{% if busy %}⏳ sedang berjalan…{% elif p.last %}{{ p.last.time }} — {{ '✅ berhasil' if p.last.ok else '❌ gagal' }}{% elif g and g.last %}{{ g.last.time }} — {{ '✅ berhasil' if g.last.ok else '❌ gagal' }}{% else %}<span class="muted">—</span>{% endif %}</td></tr>
+</table>
+<div class="row">
+{% if p.source == 'zip' %}<form method="post" enctype="multipart/form-data" class="row"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="action" value="upload">
+<input type="file" name="zip" accept=".zip" required><button class="btn-green" {{ 'disabled' if busy }}>🗜 Unggah ZIP baru &amp; Deploy</button></form>
+{% else %}<form method="post"><input type="hidden" name="csrf" value="{{ csrf }}"><button name="action" value="deploy" class="btn-green" {{ 'disabled' if busy }}>🚀 Deploy {{ 'Ulang (git pull)' if g else 'Ulang' }}</button></form>{% endif %}
+{% if n %}<a class="btn btn-gray" href="/node/{{ domain }}">⚙ Kelola aplikasi Node.js (environment, log, restart)</a>{% endif %}
+</div></div>
+
+<div class="card" id="log"><h2>Log deploy</h2>
+{% if busy %}<p>⏳ Sedang berjalan… halaman diperbarui otomatis.</p>{% endif %}
+{% if n %}<pre>{{ node_log or 'Belum ada.' }}</pre>{% else %}<pre>{{ log or 'Belum ada.' }}</pre>{% endif %}
+{% if g and git_log %}<details><summary>Log Git (pull terakhir)</summary><pre>{{ git_log }}</pre></details>{% endif %}
+</div>
+
+{% if g %}<div class="card" id="git"><h2>⎇ GitHub</h2>
+<form method="post"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="action" value="git_save">
+<table class="form">
+<tr><td class="muted" style="width:170px">Repo</td><td><input name="repo" value="{{ g.repo }}" required style="min-width:380px">
+{% if g.repo.startswith('https://github.com/') %} <a href="{{ g.repo[:-4] if g.repo.endswith('.git') else g.repo }}" target="_blank">buka ↗</a>{% endif %}</td></tr>
+<tr><td class="muted">Branch</td><td><input name="branch" value="{{ g.branch }}" style="width:140px"></td></tr>
+{% if p.type == 'custom' %}<tr><td class="muted">Perintah setelah deploy</td><td><textarea name="post_cmd" rows="4" style="width:100%;font-family:ui-monospace,monospace">{{ g.post_cmd }}</textarea>
+<div class="muted">Website Git lama: perintah ini tetap dijalankan setelah git pull.</div></td></tr>{% endif %}
+</table><button class="btn-sm">Simpan</button></form>
+<h3 style="font-size:14px;margin:14px 0 6px">Auto deploy setiap push (webhook)</h3>
+<table class="form">
+<tr><td class="muted" style="width:170px">Payload URL</td><td><code>{{ hook }}</code></td></tr>
+<tr><td class="muted">Content type</td><td><code>application/json</code></td></tr>
+<tr><td class="muted">Secret</td><td><code>{{ g.secret }}</code>
+<form method="post" class="inline" onsubmit="return confirm('Buat secret baru? Webhook lama berhenti bekerja.')"><input type="hidden" name="csrf" value="{{ csrf }}"><button name="action" value="secret" class="btn-sm btn-gray">Buat ulang</button></form></td></tr>
+<tr><td class="muted">Event</td><td>Just the push event</td></tr></table>
+<p class="muted">GitHub → repo → <b>Settings → Webhooks → Add webhook</b>. Setiap push ke <b>{{ g.branch }}</b> otomatis ter-deploy. Bila panel dilindungi Cloudflare Access, buat aturan Bypass untuk <code>/hook/*</code>.</p>
+<h3 style="font-size:14px;margin:14px 0 6px">Deploy Key (repo privat)</h3>
+<p class="muted">GitHub → repo → <b>Settings → Deploy keys → Add deploy key</b>{% if keys_url %} · <a href="{{ keys_url }}" target="_blank">buka ↗</a>{% endif %}</p>
+<pre style="white-space:pre-wrap;word-break:break-all" id="pubkey">{{ pubkey }}</pre>{{ copybtn('pubkey') }}
+</div>{% endif %}
+
+{% if env_text is not none %}<div class="card" id="env"><h2>Konfigurasi (.env)</h2>
+<form method="post"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="action" value="env_save">
+<textarea name="env_text" rows="14" style="width:100%;font-family:ui-monospace,monospace" spellcheck="false">{{ env_text }}</textarea>
+<p><button>Simpan .env</button> <span class="muted"><code>{{ p.dir }}/.env</code> · tidak ditimpa saat deploy</span></p></form></div>{% endif %}
+
+{% if p.type in ('php', 'laravel', 'ci4', 'ci3') %}<div class="card" id="db"><h2>Database</h2>
+{% set c = p.pg or p.db %}
+{% if c %}<table class="form">
+<tr><td class="muted" style="width:170px">{{ '🐘 PostgreSQL' if p.pg else 'MySQL / MariaDB' }}</td><td><code>{{ c.name }}</code> · user <code>{{ c.user }}</code> · host <code>127.0.0.1:{{ '5432' if p.pg else '3306' }}</code></td></tr>
+<tr><td class="muted">Password</td><td><details><summary>tampilkan</summary><code>{{ c.password }}</code></details></td></tr></table>
+{% if dump %}<form method="post" onsubmit="return confirm('Import {{ dump.name }}? Tabel yang sama akan DITIMPA.')"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="action" value="import_sql">
+<button class="btn-sm btn-gray">Import {{ dump.name }} dari proyek</button></form>{% endif %}
+<form method="post" enctype="multipart/form-data" class="row" style="margin-top:8px" onsubmit="return confirm('Import dump ini ke {{ c.name }}? Isi database sekarang dicadangkan dulu; tabel yang sama akan DITIMPA.')">
+<input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="action" value="import_upload">
+<input type="file" name="sql" accept=".sql,.gz,.zip" required>
+<label><input type="checkbox" name="wipe" value="1" {{ 'checked' if p.last and not p.last.ok }}> kosongkan database dulu</label>
+<button class="btn-sm btn-gray">Unggah &amp; import SQL</button>
+<span class="muted">.sql / .sql.gz / .zip · ekspor dari database lokal (phpMyAdmin/HeidiSQL{{ '/pg_dump' if p.pg }})</span></form>
+{% else %}<p class="muted">Belum ada database.</p>
+<form method="post" class="row"><input type="hidden" name="csrf" value="{{ csrf }}">
+<button name="action" value="db" class="btn-sm btn-gray">Buat database MySQL</button>
+{% if pg_on %}<button name="action" value="pg" class="btn-sm btn-gray">Buat database PostgreSQL</button>{% endif %}
+<span class="muted">kredensial otomatis dimasukkan ke konfigurasi proyek</span></form>{% endif %}
+</div>{% endif %}
+
+{% if lv and lv.artisan %}<div class="card" id="laravel"><h2>Laravel: Queue &amp; Scheduler</h2>
+<div class="table-wrap"><table><tr><th>Fitur</th><th>Status</th><th>Aksi</th></tr>
+<tr><td><b>Queue worker</b><div class="muted">php artisan queue:work, otomatis restart setelah deploy</div></td>
+<td>{% if lv.queue %}<span class="badge {{ lv.queue_state }}">{{ lv.queue_state }}</span>{% else %}<span class="badge off">nonaktif</span>{% endif %}</td>
+<td class="row"><form method="post" action="/sites/{{ domain }}/laravel" class="inline"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="what" value="queue">
+{% if lv.queue %}<button name="action" value="restart" class="btn-sm btn-gray">Restart</button> <button name="action" value="off" class="btn-sm btn-red">Matikan</button>
+{% else %}<button name="action" value="on" class="btn-sm btn-green">Aktifkan</button>{% endif %}</form></td></tr>
+<tr><td><b>Scheduler</b><div class="muted">php artisan schedule:run setiap menit (cron)</div></td>
+<td>{% if lv.schedule %}<span class="badge on">aktif</span>{% else %}<span class="badge off">nonaktif</span>{% endif %}</td>
+<td><form method="post" action="/sites/{{ domain }}/laravel" class="inline"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="what" value="schedule">
+{% if lv.schedule %}<button name="action" value="off" class="btn-sm btn-red">Matikan</button>{% else %}<button name="action" value="on" class="btn-sm btn-green">Aktifkan</button>{% endif %}</form></td></tr>
+</table></div>
+{% if qlog %}<details><summary>Log queue worker</summary><pre>{{ qlog }}</pre></details>{% endif %}
+</div>{% endif %}
+
+<div class="card"><h2>Lepas proyek</h2>
+<form method="post" onsubmit="return confirm('Lepas proyek dari {{ domain }}? Website kembali memakai public_html.')"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="action" value="release">
+<button class="btn-sm btn-red">Lepas proyek</button> <span class="muted">Folder proyek &amp; database tidak dihapus. Untuk menghapus semuanya, pakai menu <a href="/sites">Website</a> → Hapus.</span></form></div>
+<script>document.querySelectorAll('pre').forEach(function(p){p.scrollTop=p.scrollHeight;});</script>
+{% if busy %}<script>setTimeout(function(){location.reload()},4000);</script>{% endif %}
+{% endif %}
+{% endblock %}

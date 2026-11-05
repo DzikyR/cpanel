@@ -33,9 +33,9 @@ def slug(domain):
 
 
 def site_dbs(cfg, domain):
-    """Semua database milik website: dari pengaturan Git, aplikasi, lalu .env Laravel."""
+    """Semua database milik website: dari pengaturan Git, aplikasi, proyek, lalu .env Laravel."""
     out = {}
-    for section in ("git", "apps", "node"):
+    for section in ("git", "apps", "node", "projects"):
         d = (cfg.get(section, {}).get(domain) or {}).get("db")
         if d:
             out[d["name"]] = d
@@ -50,9 +50,9 @@ def site_dbs(cfg, domain):
 
 
 def site_pg_dbs(cfg, domain):
-    """Database PostgreSQL milik website (dari pengaturan Git, aplikasi, Node.js)."""
+    """Database PostgreSQL milik website (dari pengaturan Git, aplikasi, Node.js, proyek)."""
     out = {}
-    for section in ("git", "apps", "node"):
+    for section in ("git", "apps", "node", "projects"):
         d = (cfg.get(section, {}).get(domain) or {}).get("pg")
         if d:
             out[d["name"]] = d
@@ -115,7 +115,7 @@ def create(cfg, domain, log=None):
             "format": FORMAT, "domain": domain, "created": time.strftime("%Y-%m-%d %H:%M:%S"),
             "nginx_root": root, "nginx_conf": nginx, "dbs": dbs, "pg_dbs": pg_dbs,
             "git": cfg.get("git", {}).get(domain), "app": cfg.get("apps", {}).get(domain),
-            "node": cfg.get("node", {}).get(domain),
+            "node": cfg.get("node", {}).get(domain), "project": cfg.get("projects", {}).get(domain),
             "mail": {k: v for k, v in mail.items() if k not in ("cf", "brevo")} if mail else None,
             "queue": subprocess.run(["systemctl", "is-enabled", f"localpanel-queue@{domain}.service"],
                                     capture_output=True, text=True).stdout.strip() == "enabled",

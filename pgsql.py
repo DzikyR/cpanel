@@ -97,6 +97,11 @@ def dump(name, out):
         raise PGError(f"pg_dump {name} gagal: {p.stderr.strip()}")
 
 
+def wipe(creds):
+    """Kosongkan database: skema public dibuat ulang atas nama user aplikasi."""
+    psql(f'DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public AUTHORIZATION "{creds["user"]}";', db=creds["name"])
+
+
 def import_sql(creds, path):
     """Import dump ke database; objek dibuat atas nama user aplikasi (SET ROLE) agar menjadi miliknya."""
     with open(path) as f:

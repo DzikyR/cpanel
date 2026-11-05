@@ -17,9 +17,8 @@
 <div class="toc">
 <a href="#website"><b>🌐 Membuat website</b><span>domain, subdomain, online via Cloudflare</span></a>
 <a href="#upload"><b>📁 Mengunggah file project</b><span>File Manager, ZIP, edit file</span></a>
-<a href="#git"><b>⎇ Deploy dari GitHub</b><span>auto-deploy setiap push</span></a>
+<a href="#deploy"><b>🚀 Deploy Proyek</b><span>GitHub/ZIP/folder: Laravel, CI, Node.js, React…</span></a>
 <a href="#apps"><b>🧩 Aplikasi sekali klik</b><span>WordPress, OJS, Moodle, Laravel…</span></a>
-<a href="#node"><b>🟢 Aplikasi Node.js</b><span>Express, Next.js, Nuxt, API</span></a>
 <a href="#db"><b>🗄️ Database</b><span>MySQL/MariaDB & PostgreSQL</span></a>
 <a href="#mail"><b>✉️ Email</b><span>kotak surat, forwarder, webmail</span></a>
 <a href="#backup"><b>💾 Backup & restore</b><span>cadangan, pindah server</span></a>
@@ -67,18 +66,34 @@
 <p>Untuk mengimpor file <code>.sql</code> besar, cara termudah adalah memasang <b>phpMyAdmin</b> dari menu <a href="#apps">Aplikasi</a>.</p>
 </div>
 
-<div class="card" id="git"><a class="top" href="#">↑ atas</a><h2>⎇ Deploy dari GitHub</h2>
-<p>Lebih praktis daripada unggah manual bila kode project ada di GitHub: setiap <code>git push</code> website ikut terbarui.</p>
+<div class="card" id="deploy"><a class="top" href="#">↑ atas</a><span id="git"></span><span id="node"></span><h2>🚀 Deploy Proyek</h2>
+<p>Satu menu untuk memasang proyek apa pun. Panel mengenali jenisnya otomatis lalu menjalankan langkah yang sesuai.</p>
 <ol>
-<li>Menu <a href="/sites">Website</a> → <b>Hubungkan Git</b> pada website tujuan.</li>
-<li>Isi <b>URL Repo</b> dan <b>Branch</b> (mis. <code>main</code>). Repo publik: URL <code>https://github.com/user/repo.git</code>. Repo privat: URL SSH <code>git@github.com:user/repo.git</code>, lalu tempel <b>Deploy Key</b> yang ditampilkan ke GitHub (repo → Settings → Deploy keys).</li>
-<li><b>Folder publik</b>: kosong bila <code>index.php/index.html</code> ada di root repo; <code>public</code> untuk Laravel; <code>dist</code>/<code>build</code> untuk hasil build.</li>
-<li><b>Perintah setelah deploy</b> (opsional), mis. <code>composer install --no-dev</code>. Untuk Laravel klik <b>Isi preset Laravel</b>.</li>
-<li>Klik <b>Hubungkan &amp; Deploy</b> dan lihat log-nya.</li>
+<li>Menu <a href="/projects">Deploy Proyek</a> → <b>Proyek Baru</b>: pilih domain (website baru dibuat otomatis) dan <b>sumber kode</b>:
+<ul><li><b>⎇ GitHub</b> (disarankan): URL repo &amp; branch. Repo privat: tambahkan <b>Deploy Key</b> yang tampil di form ke GitHub (repo → Settings → Deploy keys) sebelum lanjut.</li>
+<li><b>🗜 Unggah ZIP</b>: tanpa folder <code>node_modules</code>/<code>vendor</code>; satu folder pembungkus di dalam ZIP otomatis dilepas.</li>
+<li><b>📁 Folder di server</b>: folder di <code>/var/www</code> yang sudah diisi lewat File Manager, dipakai di tempatnya.</li></ul></li>
+<li>Klik <b>Lanjut</b>. Halaman <b>Hasil Deteksi</b> menampilkan jenis proyek, kebutuhan database, peringatan (mis. versi PHP), dan rencana deploy. Ganti jenisnya bila deteksi keliru; untuk repo berisi beberapa aplikasi, pilih <b>subfolder</b>.</li>
+<li>Klik <b>🚀 Deploy</b> dan pantau lognya.</li>
 </ol>
-<p><b>Auto deploy:</b> salin <b>Payload URL</b> dan <b>Secret</b> dari bagian <i>Auto Deploy</i> ke GitHub (repo → Settings → Webhooks → Add webhook, content type <code>application/json</code>).</p>
-<div class="tip">Bila repo punya <code>.env.example</code>, panel otomatis membuat database MySQL + file <code>.env</code> dan mengimpor <code>database/*.sql</code> saat deploy pertama.</div>
-<div class="warn">Deploy menimpa folder repo dengan isi GitHub. Jangan mengedit file kode langsung di server untuk website yang terhubung Git; ubah di GitHub lalu push.</div>
+<div class="table-wrap"><table>
+<tr><th>Jenis</th><th>Dikenali dari</th><th>Yang dijalankan otomatis</th></tr>
+<tr><td>Laravel</td><td><code>artisan</code></td><td>composer install, <code>.env</code> (APP_KEY, APP_URL, database), build aset Vite, migrate, seeder (deploy pertama), storage:link, optimize; root <code>public/</code></td></tr>
+<tr><td>CodeIgniter 4</td><td><code>spark</code></td><td>composer install, <code>.env</code> dari berkas <code>env</code> (baseURL, database), <code>spark migrate</code>; root <code>public/</code></td></tr>
+<tr><td>CodeIgniter 3</td><td><code>system/core/CodeIgniter.php</code></td><td>isi <code>base_url</code> &amp; <code>database.php</code>; folder <code>application/</code> &amp; <code>system/</code> ditutup dari publik</td></tr>
+<tr><td>PHP native</td><td>berkas <code>.php</code></td><td>composer install (bila ada), <code>.env</code> database dari <code>.env.example</code></td></tr>
+<tr><td>Node.js</td><td><code>package.json</code> + server (Express, Next.js, Nuxt, NestJS…)</td><td>npm install + build, environment dari <code>.env.example</code>, migrasi Prisma, service systemd</td></tr>
+<tr><td>SPA</td><td><code>package.json</code> + build (Vite, React, Vue, Angular)</td><td>npm build, sajikan <code>dist/</code>/<code>build/</code>, semua rute ke <code>index.html</code></td></tr>
+<tr><td>HTML statis</td><td><code>index.html</code></td><td>disajikan langsung</td></tr>
+</table></div>
+<ul>
+<li><b>Database</b> MySQL/PostgreSQL dibuat bila proyek membutuhkannya, kredensialnya diisi ke konfigurasi, dan <code>database/*.sql</code> diimpor pada deploy pertama.</li>
+<li><b>Auto deploy:</b> di halaman proyek, salin <b>Payload URL</b> &amp; <b>Secret</b> ke GitHub (repo → Settings → Webhooks, content type <code>application/json</code>). Setiap <code>git push</code> menjalankan ulang pipeline.</li>
+<li><b>.env</b> proyek PHP bisa diedit di halaman proyek dan tidak ditimpa saat deploy. Environment Node.js diatur di <b>Kelola aplikasi Node.js</b> (pengganti <code>.env</code>; aplikasi wajib mendengarkan <code>process.env.PORT</code>).</li>
+<li>Hanya satu build berjalan dalam satu waktu; deploy lain menunggu antrean.</li>
+<li>Versi Node.js lain (18/20/22/24) dipasang dari bagian <b>Runtime</b> di menu Deploy Proyek. Python &amp; Go menyusul.</li>
+</ul>
+<div class="warn">Deploy dari GitHub menimpa folder repo dengan isi GitHub. Ubah kode di GitHub lalu push, jangan langsung di server.</div>
 </div>
 
 <div class="card" id="apps"><a class="top" href="#">↑ atas</a><h2>🧩 Aplikasi sekali klik</h2>
@@ -88,30 +103,7 @@
 <li>Klik <b>🚀 Pasang</b>. Halaman detail menampilkan log; tunggu sampai status <b>terpasang</b>.</li>
 <li>Halaman detail berisi alamat website, halaman admin, login admin, dan data database.</li>
 </ol>
-<div class="tip">Aplikasi hanya bisa dipasang di website yang masih kosong (belum dipakai Git, aplikasi lain, atau Node.js).</div>
-</div>
-
-<div class="card" id="node"><a class="top" href="#">↑ atas</a><h2>🟢 Aplikasi Node.js</h2>
-<ol>
-<li>Menu <a href="/node">Node.js</a> → <b>Buat Aplikasi Node.js</b>: pilih domain, versi Node, dan folder aplikasi (bawaan <code>nodeapp</code>).</li>
-<li>Pilih <b>Database</b> bila perlu (PostgreSQL dan/atau MySQL); kredensialnya otomatis masuk ke environment.</li>
-<li>Klik <b>🟢 Buat Aplikasi</b>. Bila folder kosong, panel membuat contoh <code>server.js</code>.</li>
-<li><b>Sumber kode</b>:
-<ul><li><b>⎇ GitHub</b> (disarankan): isi URL repo &amp; branch. Kode ditarik, lalu npm install + build + start otomatis. Repo privat: pakai URL SSH <code>git@github.com:user/repo.git</code>, salin <b>Deploy Key</b> di halaman aplikasi ke GitHub (repo → Settings → Deploy keys), lalu klik <b>🚀 Deploy Sekarang</b>.</li>
-<li><b>📁 Unggah manual</b>: unggah kode ke <code>/var/www/&lt;domain&gt;/nodeapp</code> lewat File Manager (ZIP → Ekstrak) <b>tanpa</b> folder <code>node_modules</code>.</li></ul>
-Aplikasi yang sudah ada bisa dihubungkan ke GitHub kapan saja dari kartu <b>⎇ GitHub</b> di halaman aplikasinya.</li>
-<li>Unggah manual: di halaman aplikasi klik <b>npm install</b> (atau <b>npm install + build</b>). Aplikasi otomatis di-restart. Dengan GitHub, langkah ini otomatis setiap deploy; pasang <b>webhook</b> (petunjuk di kartu GitHub) agar setiap <code>git push</code> langsung ter-deploy.</li>
-</ol>
-<div class="warn">Aplikasi <b>wajib</b> mendengarkan port dari <code>process.env.PORT</code>, contoh: <code>app.listen(process.env.PORT)</code>. Port ditentukan panel.</div>
-<ul>
-<li><b>Perintah start</b>: <code>npm start</code>, <code>node app.js</code>, <code>npx next start</code> (Next.js), <code>node .output/server/index.mjs</code> (Nuxt).</li>
-<li><b>Environment</b> (pengganti file <code>.env</code>): menu Node.js → <b>Kelola</b> → bagian <b>Pengaturan → Environment</b>. Isi <code>KEY=VALUE</code> per baris, lalu <b>Simpan &amp; Restart</b>. Nilai tersimpan di panel, bukan di folder aplikasi, jadi File Manager hanya menampilkan <code>.env.example</code>.</li>
-<li><b>Otomatis dari <code>.env.example</code></b>: saat deploy, panel menyalin nilai bawaan, membuat secret acak, mengisi URL https &amp; <code>TRUST_PROXY</code>, membuat database PostgreSQL/MySQL bila diperlukan, menjalankan migrasi Prisma, dan seeder sekali. Variabel yang perlu diisi sendiri (mis. login Google) ditampilkan di bagian atas halaman aplikasi.</li>
-<li>Database PostgreSQL tersedia sebagai <code>DATABASE_URL</code> (siap untuk Prisma, Drizzle, Sequelize, <code>pg</code>).</li>
-<li>Skrip lain di <code>package.json</code> (mis. migrasi <code>prisma migrate deploy</code>) dijalankan lewat <b>npm run</b>.</li>
-<li><b>Log aplikasi</b> menampilkan output <code>console.log</code> dan error; cek di sini bila website menampilkan "Aplikasi Node.js sedang tidak berjalan".</li>
-<li>Versi Node lain (18/20/22/24) dipasang dari bagian <b>Versi Node.js</b>.</li>
-</ul>
+<div class="tip">Aplikasi hanya bisa dipasang di website yang masih kosong (belum dipakai proyek atau aplikasi lain).</div>
 </div>
 
 <div class="card" id="db"><a class="top" href="#">↑ atas</a><h2>🗄️ Database</h2>
@@ -191,7 +183,7 @@ Aplikasi yang sudah ada bisa dihubungkan ke GitHub kapan saja dari kartu <b>⎇ 
 <h3>Website tidak bisa dibuka dari internet</h3>
 <p>Pastikan kolom <b>Publik</b> di menu Website berstatus <b>🌍 Online</b>; bila tidak, klik <b>Publikasikan</b>. Tunggu 1–2 menit.</p>
 <h3>"Aplikasi Node.js sedang tidak berjalan" (502)</h3>
-<p>Buka menu Node.js → aplikasi → <b>Log aplikasi</b>. Penyebab umum: belum <b>npm install</b>, perintah start salah, atau aplikasi tidak memakai <code>process.env.PORT</code>.</p>
+<p>Buka menu Deploy Proyek → proyek → <b>Kelola aplikasi Node.js</b> → <b>Log aplikasi</b>. Penyebab umum: belum <b>npm install</b>, perintah start salah, atau aplikasi tidak memakai <code>process.env.PORT</code>.</p>
 <h3 id="tunnel">Website kadang gagal dimuat, harus di-refresh beberapa kali</h3>
 <p>Bila semua website sesekali tidak bisa dibuka beberapa detik lalu normal lagi, biasanya koneksi <b>Cloudflare Tunnel</b> putus. Penyebab umumnya protokol <b>QUIC (UDP)</b> yang sering diputus jaringan/router. Solusinya: paksa tunnel memakai <b>HTTP/2 (TCP)</b>. Perintah di bawah dijalankan sebagai <b>root</b> di terminal server (SSH atau konsol Proxmox).</p>
 <ol>

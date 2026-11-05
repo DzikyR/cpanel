@@ -1,5 +1,5 @@
 {% extends "base.html" %}{% block title %}Node.js · {{ domain }}{% endblock %}{% block content %}
-<p><a href="/node">← Node.js</a></p>
+<p><a href="/projects/{{ domain }}">← Proyek {{ domain }}</a></p>
 {% if crash %}<div class="card" style="border-color:var(--err)"><h2>❌ Aplikasi gagal berjalan</h2>
 <p>Output terakhir aplikasi (penyebab biasanya di baris <code>Error:</code>):</p><pre>{{ crash }}</pre>
 <p class="muted">Penyebab umum: variabel environment belum diisi (lihat bagian Pengaturan), database belum dibuat, perintah start salah, atau aplikasi tidak memakai <code>process.env.PORT</code>. Setelah diperbaiki klik <b>Simpan &amp; Restart</b>.</p></div>{% endif %}
@@ -13,7 +13,7 @@
 <tr><td class="muted">Website</td><td><a href="{{ url }}" target="_blank">{{ url }}</a> <span class="muted">→ nginx → 127.0.0.1:{{ n.port }}</span>
 {% if public %} <span class="badge on">🌍 Online</span>{% elif public == false %} <span class="badge off">belum publik</span>{% endif %}</td></tr>
 <tr><td class="muted">Folder</td><td><a href="/files?p={{ (domain ~ '/' ~ rel_dir)|urlencode }}"><code>{{ n.dir }}</code></a>{% if not has_pkg %} <span class="badge off">package.json belum ada</span>{% endif %}
-{% if git %}<span class="muted"> · Git: <a href="/sites/{{ domain }}/git">{{ git.repo.split('/')[-1] }} ({{ git.branch }})</a></span>{% endif %}</td></tr>
+{% if git %}<span class="muted"> · Git: <a href="/projects/{{ domain }}#git">{{ git.repo.split('/')[-1] }} ({{ git.branch }})</a></span>{% endif %}</td></tr>
 </table>
 <form method="post" class="row"><input type="hidden" name="csrf" value="{{ csrf }}">
 {% if st.state == 'active' %}<button name="action" value="restart" class="btn-green">🔄 Restart</button><button name="action" value="stop" class="btn-red">⏹ Stop</button>
@@ -36,7 +36,7 @@
 <form method="post" class="row"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="action" value="git_deploy">
 <button class="btn-green" {{ 'disabled' if git_running or running }}>🚀 Deploy Sekarang</button>
 <span class="muted">git pull → {{ 'npm install + build → restart' if n.auto_install else 'restart' }}</span>
-<a class="btn btn-sm btn-gray" href="/sites/{{ domain }}/git">Pengaturan Git lengkap</a></form>
+<a class="btn btn-sm btn-gray" href="/projects/{{ domain }}#git">Pengaturan Git &amp; webhook</a></form>
 {% if git_log %}<details {{ 'open' if git_running or (git.last and not git.last.ok) }}><summary>Log deploy Git</summary><pre>{{ git_log }}</pre></details>{% endif %}
 <h3 style="font-size:14px;margin:14px 0 6px">Auto deploy setiap push</h3>
 <p class="muted">GitHub → repo → <b>Settings → Webhooks → Add webhook</b>: Payload URL <code>{{ hook }}</code>, Content type <code>application/json</code>, Secret <code>{{ git.secret }}</code>, event <i>Just the push event</i>.</p>
@@ -56,7 +56,7 @@
 <div class="card" id="env"><h2>Pengaturan</h2>
 <form method="post"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="action" value="save">
 <table class="form">
-<tr><td class="muted" style="width:170px">Versi Node.js</td><td><select name="version">{% for k, label in runtimes %}<option value="{{ k }}" {{ 'selected' if k == n.version }}>{{ label }}</option>{% endfor %}</select> <a class="muted" href="/node#versi">+ versi lain</a></td></tr>
+<tr><td class="muted" style="width:170px">Versi Node.js</td><td><select name="version">{% for k, label in runtimes %}<option value="{{ k }}" {{ 'selected' if k == n.version }}>{{ label }}</option>{% endfor %}</select> <a class="muted" href="/projects#versi">+ versi lain</a></td></tr>
 <tr><td class="muted">Folder aplikasi</td><td><code>/var/www/{{ domain }}/</code><input name="dir" value="{{ rel_dir }}" required style="width:160px"></td></tr>
 <tr><td class="muted">Perintah start</td><td><input name="start" value="{{ n.start }}" required style="min-width:340px;font-family:ui-monospace,monospace"><div class="muted">Dijalankan di folder aplikasi sebagai www-data. Aplikasi wajib mendengarkan <code>process.env.PORT</code> ({{ n.port }}).</div></td></tr>
 <tr><td class="muted">Environment</td><td><textarea name="env" rows="6" style="width:100%;max-width:560px;font-family:ui-monospace,monospace" placeholder="KEY=VALUE per baris">{{ env_text }}</textarea>
@@ -83,9 +83,9 @@ Otomatis juga: <code>NODE_ENV=production</code> (bisa ditimpa), <code>PORT={{ n.
 <div class="card"><h2>Log npm</h2>{% if running %}<p>⏳ Sedang berjalan…</p>{% endif %}<pre id="log">{{ log or 'Belum ada.' }}</pre></div>
 <div class="card"><h2>Log aplikasi <span class="muted">(100 baris terakhir)</span></h2><pre id="jl">{{ journal or 'Belum ada.' }}</pre></div>
 
-<div class="card"><h2>Lepas Node.js</h2>
-<form method="post" onsubmit="return confirm('Hentikan aplikasi dan kembalikan {{ domain }} ke PHP?')"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="action" value="remove">
-<button class="btn-sm btn-red">Lepas Node.js</button> <span class="muted">Service dihentikan, website kembali memakai PHP. Folder aplikasi & database tidak dihapus.</span></form></div>
+<div class="card"><h2>Lepas proyek</h2>
+<form method="post" onsubmit="return confirm('Hentikan aplikasi dan lepas proyek dari {{ domain }}?')"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="action" value="remove">
+<button class="btn-sm btn-red">Lepas proyek</button> <span class="muted">Service dihentikan, website kembali memakai public_html. Folder aplikasi & database tidak dihapus.</span></form></div>
 <script>document.querySelectorAll('pre').forEach(function(p){p.scrollTop=p.scrollHeight;});</script>
 {% if running or git_running %}<script>setTimeout(function(){location.reload()},4000);</script>{% endif %}
 {% endblock %}

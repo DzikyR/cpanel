@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """LocalPanel - panel hosting sederhana ala cPanel (Nginx + PHP-FPM + MariaDB)."""
-import functools, glob, json, os, re, secrets, shutil, subprocess, threading, time
+import functools, glob, json, os, re, secrets, shutil, subprocess, threading, time, zipfile
 from pathlib import Path
 
 import psutil, pymysql
@@ -15,6 +15,7 @@ import cloudflare as cfapi
 import gitdeploy
 import nodeapp
 import pgsql
+import projects
 import mailsrv
 import brevo
 
@@ -377,6 +378,7 @@ def sites():
     for x in sites_:
         x["git"] = cfg.get("git", {}).get(x["domain"])
         x["node"] = cfg.get("node", {}).get(x["domain"])
+        x["project"] = cfg.get("projects", {}).get(x["domain"])
         x["publishable"] = any(x["domain"] == z or x["domain"].endswith("." + z) for z in zones)
     return render_template("sites.html", sites=sites_, public=public, zones=zones, cf_on=cf_enabled(),
                            cf_auto=cfg.get("cf_auto", True), cf_err=cf_err)
@@ -415,9 +417,16 @@ def site_toggle(domain):
 @app.post("/sites/<domain>/delete")
 @login_required
 def site_delete(domain):
-    conf = NGINX_AVAIL / f"{SITE_PREFIX}{domain}.conf"
-    if not DOMAIN_RE.match(domain) or not conf.exists():
+    if not DOMAIN_RE.match(domain) or not site_exists(domain):
         abort(404)
+    delete_site(domain, request.form.get("files") == "1")
+    flash(f"Website {domain} dihapus", "ok")
+    return redirect(url_for("sites"))
+
+
+def delete_site(domain, wipe):
+    """Hapus vhost, rute Cloudflare, pengaturan panel; wipe=True juga file & database website."""
+    conf = NGINX_AVAIL / f"{SITE_PREFIX}{domain}.conf"
     (NGINX_ENABLED / conf.name).unlink(missing_ok=True)
     conf.unlink()
     run(["systemctl", "reload", "nginx"])
@@ -429,12 +438,9 @@ def site_delete(domain):
                 c.unpublish(domain)
         except cfapi.CFError as e:
             flash(f"Rute Cloudflare untuk {domain} gagal dihapus: {e}", "error")
-    wipe = request.form.get("files") == "1"
     remove_site_data(domain, wipe)
     if wipe:
         shutil.rmtree(WWW / domain, ignore_errors=True)
-    flash(f"Website {domain} dihapus", "ok")
-    return redirect(url_for("sites"))
 
 
 def remove_site_data(domain, drop_db):
@@ -449,6 +455,7 @@ def remove_site_data(domain, drop_db):
     mail_remove(domain, drop_db)
     cfg.get("git", {}).pop(domain, None)
     cfg.get("apps", {}).pop(domain, None)
+    cfg.get("projects", {}).pop(domain, None)
     cfg.get("backup_schedule", {}).pop(domain, None)
     save_config()
     gitdeploy.remove_key(domain)
@@ -501,17 +508,24 @@ def git_done(domain):
         if ok and laravel_status(domain)["queue"]:
             run(["systemctl", "restart", queue_unit(domain)])
         n = cfg.get("node", {}).get(domain)
+        p = cfg.get("projects", {}).get(domain)
         if ok and n:
             if n.get("auto_install", True):
                 node_deploy(domain)
             elif nodeapp.status(domain)["enabled"]:
                 nodeapp.control(domain, "restart")
+        elif ok and p and p.get("status") == "ok" and p["type"] in projects.PIPELINES:
+            project_run(domain)
     return cb
 
 
 def git_db(domain):
-    """Pembuat database MySQL + .env otomatis saat deploy; tidak dipakai aplikasi Node.js (punya env sendiri)."""
-    return None if domain in cfg.get("node", {}) else site_db(domain)
+    """Pembuat database MySQL + .env otomatis saat git pull: hanya untuk website Git lama (perintah manual).
+    Proyek lain menyiapkan database lewat pipeline-nya; Node.js punya environment sendiri."""
+    p = cfg.get("projects", {}).get(domain)
+    if p and p["type"] == "custom":
+        return site_db(domain)
+    return None if p or domain in cfg.get("node", {}) else site_db(domain)
 
 
 def git_connect(domain, repo, branch):
@@ -613,88 +627,18 @@ def site_laravel(domain):
     elif what == "queue" and act == "restart":
         run(["systemctl", "restart", queue_unit(domain)])
         flash("Queue worker di-restart", "ok")
-    return redirect(url_for("site_git", domain=domain) + "#laravel")
+    return redirect(url_for("project_detail", domain=domain) + "#laravel")
 
 
-@app.route("/sites/<domain>/git", methods=["GET", "POST"])
+@app.route("/sites/<domain>/git")
 @login_required
 def site_git(domain):
-    if not DOMAIN_RE.match(domain) or not (NGINX_AVAIL / f"{SITE_PREFIX}{domain}.conf").exists():
+    """Git Deploy kini bagian dari Deploy Proyek."""
+    if not DOMAIN_RE.match(domain) or not site_exists(domain):
         abort(404)
-    allg = cfg.setdefault("git", {})
-    g = allg.get(domain)
-    if request.method == "POST":
-        act = request.form.get("action")
-        if act == "save":
-            repo = request.form.get("repo", "").strip()
-            branch = request.form.get("branch", "").strip() or "main"
-            subdir = request.form.get("subdir", "").strip().strip("/")
-            if not gitdeploy.REPO_RE.match(repo):
-                flash("URL repo tidak valid. Contoh: https://github.com/user/repo.git atau git@github.com:user/repo.git", "error")
-            elif not gitdeploy.BRANCH_RE.match(branch) or not gitdeploy.SUBDIR_RE.match(subdir) or ".." in subdir:
-                flash("Branch atau folder publik tidak valid", "error")
-            else:
-                first = g is None
-                g = allg.setdefault(domain, {"secret": secrets.token_hex(20)})
-                g.update(repo=repo, branch=branch, subdir=subdir,
-                         post_cmd=request.form.get("post_cmd", "").replace("\r\n", "\n").strip())
-                save_config()
-                try:
-                    root = gitdeploy.repo_dir(WWW, domain) / subdir if subdir else gitdeploy.repo_dir(WWW, domain)
-                    set_site_root(domain, root)
-                except RuntimeError as e:
-                    flash(f"Gagal mengubah root nginx: {e}", "error")
-                if first or request.form.get("deploy_now") == "1":
-                    gitdeploy.deploy(WWW, domain, g, git_done(domain), git_db(domain))
-                    flash("Pengaturan disimpan, deploy dimulai…", "ok")
-                else:
-                    flash("Pengaturan disimpan", "ok")
-        elif act == "deploy" and g:
-            if gitdeploy.deploy(WWW, domain, g, git_done(domain), git_db(domain)):
-                flash("Deploy dimulai…", "ok")
-            else:
-                flash("Deploy masih berjalan", "error")
-        elif act == "import_sql" and g and g.get("db"):
-            dump = gitdeploy.find_sql_dump(gitdeploy.repo_dir(WWW, domain))
-            if not dump:
-                flash("Tidak ada file .sql di folder database/ atau root repo", "error")
-            else:
-                bdir = BASE / "db-backups"
-                bdir.mkdir(mode=0o700, exist_ok=True)
-                backup = bdir / f"{g['db']['name']}-{time.strftime('%Y%m%d-%H%M%S')}.sql"
-                with open(backup, "w") as f:
-                    subprocess.run(["mysqldump", g["db"]["name"]], stdout=f)
-                try:
-                    gitdeploy.import_sql(g["db"]["name"], dump)
-                    flash(f"{dump.name} berhasil diimport. Backup sebelumnya: {backup}", "ok")
-                except RuntimeError as e:
-                    flash(str(e), "error")
-        elif act == "secret" and g:
-            g["secret"] = secrets.token_hex(20)
-            save_config()
-            flash("Secret webhook dibuat ulang. Perbarui juga di GitHub.", "ok")
-        elif act == "disconnect" and g:
-            laravel_set(domain, "queue", False)
-            laravel_set(domain, "schedule", False)
-            allg.pop(domain)
-            save_config()
-            try:
-                set_site_root(domain, WWW / domain / "public_html")
-            except RuntimeError as e:
-                flash(f"Gagal mengubah root nginx: {e}", "error")
-            if request.form.get("delete_repo") == "1":
-                shutil.rmtree(gitdeploy.repo_dir(WWW, domain), ignore_errors=True)
-                shutil.rmtree(gitdeploy.src_dir(WWW, domain), ignore_errors=True)
-            flash("Git diputus. Website kembali memakai public_html.", "ok")
-        return redirect(url_for("site_git", domain=domain))
-    proto = request.headers.get("X-Forwarded-Proto", request.scheme)
-    return render_template("git.html", domain=domain, g=g, pubkey=gitdeploy.ensure_key(domain),
-                           hook=f"{proto}://{request.host}/hook/{domain}",
-                           running=gitdeploy.is_running(domain), log=gitdeploy.read_log(domain),
-                           dump=gitdeploy.find_sql_dump(gitdeploy.repo_dir(WWW, domain)) if g and g.get("db") else None,
-                           lv=laravel_status(domain) if g else None,
-                           qlog=run(["journalctl", "-u", queue_unit(domain), "-n", "30", "--no-pager", "-o", "short-iso"])[1]
-                           if g and laravel_status(domain)["queue"] else "")
+    if domain in proj_cfg():
+        return redirect(url_for("project_detail", domain=domain) + "#git")
+    return redirect(url_for("projects_page", domain=domain))
 
 
 @app.post("/hook/<domain>")
@@ -945,8 +889,7 @@ def logs():
 def free_sites():
     """Website yang belum dipakai Git/aplikasi (bisa dipasangi aplikasi)."""
     return [x["domain"] for x in list_sites()
-            if x["domain"] not in cfg.get("git", {}) and x["domain"] not in cfg.get("apps", {})
-            and x["domain"] not in cfg.get("node", {})]
+            if not any(x["domain"] in cfg.get(s, {}) for s in ("git", "apps", "node", "projects"))]
 
 
 def app_done(domain):
@@ -988,8 +931,8 @@ def apps_page():
             flash("Pilih aplikasi", "error")
         elif not DOMAIN_RE.match(domain):
             flash("Nama domain tidak valid", "error")
-        elif domain in cfg.get("git", {}) or domain in cfg.get("apps", {}) or domain in cfg.get("node", {}):
-            flash(f"{domain} sudah dipakai Git deploy / aplikasi lain / Node.js", "error")
+        elif any(domain in cfg.get(s, {}) for s in ("git", "apps", "node", "projects")):
+            flash(f"{domain} sudah dipakai proyek / aplikasi lain", "error")
         elif recipe["admin"] and not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", admin["email"]):
             flash("Email admin tidak valid", "error")
         elif recipe["admin"] and not re.match(r"^[A-Za-z0-9_.-]{3,32}$", admin["user"]):
@@ -1049,16 +992,6 @@ def set_vhost(domain, text):
     run(["systemctl", "reload", "nginx"])
 
 
-def php_vhost(domain):
-    """Vhost PHP biasa (dipakai lagi saat Node.js dilepas): root repo Git bila ada, selain itu public_html."""
-    g = cfg.get("git", {}).get(domain)
-    root = WWW / domain / "public_html"
-    if g:
-        rd = gitdeploy.repo_dir(WWW, domain)
-        root = rd / g["subdir"] if g.get("subdir") else rd
-    return VHOST.format(domain=domain, root=root)
-
-
 def node_apply(domain, n):
     """Tulis service systemd + vhost proxy nginx sesuai pengaturan."""
     nodeapp.write_service(WWW, domain, n)
@@ -1071,11 +1004,13 @@ def node_prepare(domain):
     n = cfg["node"][domain]
     info = nodeapp.inspect(n["dir"])
     msgs = []
+    # db_auto=False: pengguna memilih "tanpa database" saat konfirmasi Deploy Proyek
+    need = info["db"] if n.get("db_auto", True) else None
     try:
-        if info["db"] == "pgsql" and not n.get("pg") and pgsql.available():
+        if need == "pgsql" and not n.get("pg") and pgsql.available():
             site_pg(domain, "node")()
             msgs.append("database PostgreSQL dibuat (DATABASE_URL)")
-        elif info["db"] == "mysql" and not n.get("db"):
+        elif need == "mysql" and not n.get("db"):
             site_db(domain, "node")()
             msgs.append("database MySQL dibuat (DATABASE_URL)")
     except (pymysql.MySQLError, pgsql.PGError) as e:
@@ -1127,70 +1062,11 @@ def node_form(n, domain):
     return None
 
 
-@app.route("/node", methods=["GET", "POST"])
+@app.get("/node")
 @login_required
 def node_page():
-    nodes = cfg.setdefault("node", {})
-    if request.method == "POST":
-        domain = form_domain()
-        n = {"port": None, "db": None}
-        err = node_form(n, domain) if DOMAIN_RE.match(domain) else "Nama domain tidak valid"
-        if not err and (domain in nodes or domain in cfg.get("apps", {})):
-            err = f"{domain} sudah dipakai aplikasi Node.js / aplikasi lain"
-        if not err and not site_exists(domain):
-            publish = request.form.get("publish") == "1" and in_cf_zone(domain)
-            err = (publish and publish_conflict(domain)) or create_site(domain)
-            if not err and publish and (msg := publish_site(domain)):
-                flash(msg[1], msg[0])
-        if err:
-            flash(err, "error")
-            return redirect(url_for("node_page"))
-        repo = request.form.get("repo", "").strip()
-        g = None
-        if repo:
-            n["dir"] = str(gitdeploy.repo_dir(WWW, domain))
-            g, gerr = git_connect(domain, repo, request.form.get("branch", "").strip() or "main")
-            if gerr:
-                flash(gerr, "error")
-        app_dir = Path(n["dir"])
-        if not repo and request.form.get("starter") == "1" and nodeapp.starter(app_dir):
-            flash("Contoh aplikasi (server.js) dibuat. Ganti dengan aplikasi Anda lewat File Manager atau Git.", "ok")
-        app_dir.mkdir(parents=True, exist_ok=True)
-        fix_owner(WWW / domain)
-        n["start"] = n["start"] or nodeapp.guess_start(app_dir)
-        n["port"] = nodeapp.free_port({x["port"] for x in nodes.values()})
-        nodes[domain] = n
-        save_config()
-        try:
-            if request.form.get("make_db") in ("mysql", "both"):
-                site_db(domain, "node")()
-            if request.form.get("make_db") in ("pgsql", "both"):
-                site_pg(domain, "node")()
-        except (pymysql.MySQLError, pgsql.PGError) as e:
-            flash(f"Database gagal dibuat: {e}", "error")
-        try:
-            node_apply(domain, n)
-        except RuntimeError as e:
-            flash(f"Konfigurasi nginx gagal: {e}", "error")
-        if g:
-            gitdeploy.ensure_key(domain)
-            gitdeploy.deploy(WWW, domain, g, git_done(domain), None)
-            flash(f"Aplikasi Node.js {domain} dibuat. Menarik kode dari GitHub, lalu npm install & start… "
-                  "(repo privat: tambahkan Deploy Key di bawah ke GitHub, lalu klik Deploy)", "ok")
-        elif (app_dir / "package.json").exists():
-            _, msgs = node_deploy(domain)
-            flash(f"Aplikasi Node.js {domain} dibuat. npm install & start berjalan…"
-                  + ("; " + "; ".join(msgs) if msgs else ""), "ok")
-        else:
-            flash(f"Aplikasi Node.js {domain} dibuat. Unggah aplikasi (package.json) ke {app_dir}, lalu klik npm install.", "ok")
-        return redirect(url_for("node_detail", domain=domain))
-    rows = [{"domain": d, **n, "st": nodeapp.status(d), "running": nodeapp.is_running(d)} for d, n in sorted(nodes.items())]
-    runtimes = nodeapp.runtimes()
-    free = [x["domain"] for x in list_sites() if x["domain"] not in nodes and x["domain"] not in cfg.get("apps", {})]
-    return render_template("node.html", pg_on=pgsql.available(), rows=rows, runtimes=runtimes, majors=nodeapp.MAJORS,
-                           installed={k for k, _ in runtimes}, used={n["version"] for n in nodes.values()},
-                           busy=nodeapp.runtime_busy(), rlog=nodeapp.runtime_log(), free=free, zones=cf_zones(),
-                           cf_on=cf_enabled(), cf_auto=cfg.get("cf_auto", True))
+    """Menu Node.js dilebur ke Deploy Proyek."""
+    return redirect(url_for("projects_page"))
 
 
 @app.get("/node/deploy-key")
@@ -1219,7 +1095,7 @@ def node_runtime():
         flash(f"Mengunduh Node.js {major}…", "ok")
     else:
         flash("Unduhan lain masih berjalan", "error")
-    return redirect(url_for("node_page") + "#versi")
+    return redirect(url_for("projects_page") + "#versi")
 
 
 @app.route("/node/<domain>", methods=["GET", "POST"])
@@ -1285,6 +1161,8 @@ def node_detail(domain):
                 if (gitdeploy.src_dir(WWW, domain) / ".git").exists() or not rd.exists() or not any(rd.iterdir()) \
                         or (rd / ".git").exists():
                     n["dir"] = str(rd)
+                    proj_cfg().setdefault(domain, {"type": "node", "status": "ok", "initialized": True}).update(
+                        source="git", base=str(rd), subdir="", dir=str(rd))
                     save_config()
                     node_apply(domain, n)
                     gitdeploy.deploy(WWW, domain, g, git_done(domain), None)
@@ -1303,16 +1181,13 @@ def node_detail(domain):
             else:
                 flash("Deploy masih berjalan", "error")
         elif act == "remove":
-            cfg["node"].pop(domain)
-            save_config()
+            proj_cfg().setdefault(domain, {"type": "node", "source": "folder", "dir": n["dir"], "status": "ok"})
             try:
-                set_vhost(domain, php_vhost(domain))
+                project_release(domain)
             except RuntimeError as e:
                 flash(f"Konfigurasi nginx gagal: {e}", "error")
-            time.sleep(1)  # beri waktu worker nginx lama selesai sebelum aplikasi dimatikan
-            nodeapp.remove(domain)
-            flash(f"Node.js dilepas dari {domain}. Website kembali memakai PHP; folder aplikasi & database tetap ada.", "ok")
-            return redirect(url_for("node_page"))
+            flash(f"Proyek Node.js dilepas dari {domain}. Website kembali memakai public_html; folder aplikasi & database tetap ada.", "ok")
+            return redirect(url_for("projects_page"))
         return redirect(url_for("node_detail", domain=domain))
     app_dir = Path(n["dir"])
     site = WWW / domain
@@ -1340,6 +1215,414 @@ def node_detail(domain):
                            git_log=gitdeploy.read_log(domain),
                            hook=f"{request.headers.get('X-Forwarded-Proto', request.scheme)}://{request.host}/hook/{domain}",
                            rel_dir=str(app_dir.relative_to(site)) if site in app_dir.parents else n["dir"])
+
+
+# ---------- deploy proyek ----------
+def proj_cfg():
+    return cfg.setdefault("projects", {})
+
+
+def migrate_projects():
+    """Daftarkan aplikasi Node.js & website Git lama sebagai proyek. Service & vhost tidak diubah (tanpa restart)."""
+    pr = proj_cfg()
+    before = len(pr)
+    for d, n in cfg.get("node", {}).items():
+        pr.setdefault(d, {"type": "node", "source": "git" if d in cfg.get("git", {}) else "folder", "base": n["dir"],
+                          "subdir": "", "dir": n["dir"], "root": ".", "status": "ok", "initialized": True})
+    for d, g in cfg.get("git", {}).items():
+        if d not in pr and d not in cfg.get("apps", {}):
+            rd = str(gitdeploy.repo_dir(WWW, d))
+            # perintah setelah deploy buatan pengguna tetap dipakai apa adanya
+            pr[d] = {"type": "custom", "source": "git", "base": rd, "subdir": "", "dir": rd,
+                     "root": g.get("subdir") or ".", "status": "ok", "initialized": True}
+    if len(pr) != before:
+        save_config()
+
+
+def project_root(p):
+    r = p.get("root") or "."
+    return Path(p["dir"]) if r == "." else Path(p["dir"]) / r
+
+
+def project_vhost(domain, p):
+    """Vhost PHP/statis proyek: root folder publik, fallback SPA, folder yang tidak boleh diakses (CI3)."""
+    text = VHOST.format(domain=domain, root=project_root(p))
+    if p.get("fallback"):
+        text = text.replace("try_files $uri $uri/ /index.php?$query_string;", f"try_files $uri $uri/ {p['fallback']};")
+    deny = "".join(f"    location ^~ /{d}/ {{ deny all; }}\n" for d in p.get("deny", []))
+    return text.replace("    location ~ /\\.(?!well-known)", deny + "    location ~ /\\.(?!well-known)")
+
+
+def project_run(domain):
+    """Pipeline proyek PHP/statis/SPA. False bila deploy lain masih berjalan."""
+    p = proj_cfg()[domain]
+    ctx = {"url": site_url(domain), "db": p.get("db"), "pg": p.get("pg"), "first": not p.get("initialized"),
+           "imported": bool(p.get("db_imported")), "node_version": p.get("node_version", "system"), "env": p.get("env", {})}
+    return projects.deploy(WWW, domain, p, ctx, project_done(domain))
+
+
+def project_done(domain):
+    def cb(ok, result):
+        p = proj_cfg().get(domain)
+        if p is None:
+            return
+        p["last"] = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "ok": ok}
+        if ok:
+            p["initialized"] = True
+            if result.get("root"):
+                p.update(root=result["root"], fallback=result.get("fallback"))
+            if p["type"] != "custom":
+                try:
+                    set_vhost(domain, project_vhost(domain, p))
+                except RuntimeError as e:
+                    with open(projects.log_path(domain), "a") as log:
+                        log.write(f"\n❌ Konfigurasi nginx gagal: {e}\n")
+                    p["last"]["ok"] = False
+            if laravel_status(domain)["queue"]:
+                run(["systemctl", "restart", queue_unit(domain)])
+        save_config()
+    return cb
+
+
+def project_deploy(domain):
+    """Deploy ulang sesuai sumber: Git = pull lalu pipeline (lewat git_done); ZIP/folder = langsung pipeline."""
+    p = proj_cfg()[domain]
+    g = cfg.get("git", {}).get(domain)
+    if p["source"] == "git" and g:
+        return gitdeploy.deploy(WWW, domain, g, git_done(domain), git_db(domain))
+    if p["type"] == "node":
+        return node_deploy(domain)[0]
+    return project_run(domain)
+
+
+def project_busy(domain):
+    return gitdeploy.is_running(domain) or projects.is_running(domain) or nodeapp.is_running(domain)
+
+
+def folder_source(rel):
+    """Folder sumber di dalam /var/www (dipakai di tempat). Kembalikan (path, error)."""
+    rel = rel.strip().strip("/")
+    p = (WWW / rel).resolve()
+    if not rel or ".." in rel.split("/") or WWW not in p.parents or not p.is_dir():
+        return None, "Folder tidak ditemukan di /var/www (contoh: tokoku.test/aplikasi)"
+    return p, None
+
+
+def project_zip(domain, upload, dest):
+    """Simpan & ekstrak ZIP unggahan ke dest. Kembalikan pesan error atau None."""
+    tmp = WWW / domain / ".upload.zip"
+    try:
+        upload.save(tmp)
+        n = projects.extract_zip(tmp, dest)
+        return None if n else "ZIP kosong"
+    except (zipfile.BadZipFile, RuntimeError, OSError) as e:
+        return f"ZIP tidak bisa diekstrak: {e}"
+    finally:
+        tmp.unlink(missing_ok=True)
+        fix_owner(WWW / domain)
+
+
+def project_release(domain):
+    """Lepas proyek: website kembali memakai public_html. Folder proyek & database tetap ada."""
+    p = proj_cfg().pop(domain)
+    laravel_set(domain, "queue", False)
+    laravel_set(domain, "schedule", False)
+    cfg.get("git", {}).pop(domain, None)
+    save_config()
+    if p["type"] == "node" and cfg.get("node", {}).pop(domain, None) is not None:
+        save_config()
+        set_vhost(domain, VHOST.format(domain=domain, root=WWW / domain / "public_html"))
+        time.sleep(1)  # beri waktu worker nginx lama selesai sebelum aplikasi dimatikan
+        nodeapp.remove(domain)
+    else:
+        set_site_root(domain, WWW / domain / "public_html")
+        set_site_fallback(domain, "/index.php")
+
+
+@app.route("/projects", methods=["GET", "POST"])
+@login_required
+def projects_page():
+    pr = proj_cfg()
+    if request.method == "POST":
+        domain = form_domain()
+        src = request.form.get("src")
+        repo, branch = request.form.get("repo", "").strip(), request.form.get("branch", "").strip() or "main"
+        upload = request.files.get("zip")
+        folder, err = None, None if DOMAIN_RE.match(domain) else "Nama domain tidak valid"
+        if not err and any(domain in cfg.get(s, {}) for s in ("projects", "apps", "node", "git")):
+            err = f"{domain} sudah dipakai proyek / aplikasi lain"
+        if not err and src == "git":
+            rd = gitdeploy.repo_dir(WWW, domain)
+            if not gitdeploy.REPO_RE.match(repo):
+                err = "URL repo tidak valid. Contoh: https://github.com/user/repo.git"
+            elif not gitdeploy.BRANCH_RE.match(branch):
+                err = "Nama branch tidak valid"
+            elif rd.exists() and any(rd.iterdir()):
+                err = f"Folder {rd} sudah berisi file. Kosongkan dulu lewat File Manager."
+        elif not err and src == "zip":
+            if not upload or not upload.filename.lower().endswith(".zip"):
+                err = "Pilih berkas .zip"
+        elif not err and src == "folder":
+            folder, err = folder_source(request.form.get("folder", ""))
+        elif not err:
+            err = "Pilih sumber kode"
+        new_site = not site_exists(domain)
+        if not err and new_site:
+            publish = request.form.get("publish") == "1" and in_cf_zone(domain)
+            err = (publish and publish_conflict(domain)) or create_site(domain)
+            if not err and publish and (msg := publish_site(domain)):
+                flash(msg[1], msg[0])
+        if err:
+            flash(err, "error")
+            return redirect(url_for("projects_page"))
+        base = folder or gitdeploy.repo_dir(WWW, domain)
+        pr[domain] = {"type": None, "source": src, "base": str(base), "subdir": "", "dir": str(base),
+                      "status": "draft", "new_site": new_site}
+        save_config()
+        if src == "git":
+            g, _ = git_connect(domain, repo, branch)
+            gitdeploy.ensure_key(domain)
+            gitdeploy.deploy(WWW, domain, g, git_done(domain), None)
+        elif src == "zip" and (zerr := project_zip(domain, upload, base)):
+            flash(zerr, "error")
+        return redirect(url_for("project_detail", domain=domain))
+    rows = []
+    for d, p in sorted(pr.items()):
+        n = cfg.get("node", {}).get(d)
+        rows.append({"domain": d, **p, "busy": project_busy(d), "svc": nodeapp.status(d) if n else None,
+                     "git": cfg.get("git", {}).get(d)})
+    runtimes = nodeapp.runtimes()
+    used = {n["version"] for n in cfg.get("node", {}).values()} | {p.get("node_version") for p in pr.values()}
+    free = [x["domain"] for x in list_sites() if not any(x["domain"] in cfg.get(s, {}) for s in ("projects", "apps", "node", "git"))]
+    return render_template("projects.html", rows=rows, types=projects.TYPES, runtimes=runtimes, majors=nodeapp.MAJORS,
+                           installed={k for k, _ in runtimes}, used=used, busy=nodeapp.runtime_busy(),
+                           rlog=nodeapp.runtime_log(), free=free, zones=cf_zones(), cf_on=cf_enabled(),
+                           cf_auto=cfg.get("cf_auto", True), prefill=request.args.get("domain", ""))
+
+
+@app.route("/projects/<domain>", methods=["GET", "POST"])
+@login_required
+def project_detail(domain):
+    p = proj_cfg().get(domain)
+    if not p:
+        abort(404)
+    if request.method == "POST":
+        act = request.form.get("action")
+        anchor = project_action(domain, p, act)
+        if anchor == "gone":
+            return redirect(url_for("projects_page"))
+        return redirect(url_for("project_detail", domain=domain) + (f"#{anchor}" if anchor else ""))
+    g = cfg.get("git", {}).get(domain)
+    d = Path(p["dir"])
+    det = projects.detect(d, projects.php_version()) if p["status"] == "draft" else None
+    hook = f"{request.headers.get('X-Forwarded-Proto', request.scheme)}://{request.host}/hook/{domain}"
+    env_file = d / ".env"
+    public = None
+    if cf_enabled() and in_cf_zone(domain):
+        try:
+            public = domain in cf().public_hostnames()
+        except cfapi.CFError:
+            pass
+    return render_template(
+        "project_detail.html", domain=domain, p=p, g=g, det=det, types=projects.TYPES, deployable=projects.DEPLOYABLE,
+        needs_node=projects.NEEDS_NODE, plan=projects.plan(det, p) if det and det["type"] else [],
+        candidates=projects.candidates(d) if det and not det["type"] else [],
+        fetching=gitdeploy.is_running(domain), busy=project_busy(domain), url=site_url(domain), public=public,
+        n=cfg.get("node", {}).get(domain), svc=nodeapp.status(domain) if domain in cfg.get("node", {}) else None,
+        has_files=d.is_dir() and any(d.iterdir()), log=projects.read_log(domain), git_log=gitdeploy.read_log(domain),
+        node_log=nodeapp.read_log(domain), hook=hook, pubkey=gitdeploy.ensure_key(domain) if p["source"] == "git" else None,
+        keys_url=gitdeploy.github_keys_url((g or {}).get("repo")), runtimes=nodeapp.runtimes(), pg_on=pgsql.available(),
+        env_text=env_file.read_text(errors="replace") if p["type"] in projects.PHP_TYPES and env_file.is_file() else None,
+        dump=gitdeploy.find_sql_dump(d) if p.get("db") or p.get("pg") else None,
+        lv=laravel_status(domain) if p["type"] in ("laravel", "custom") else None,
+        qlog=run(["journalctl", "-u", queue_unit(domain), "-n", "30", "--no-pager", "-o", "short-iso"])[1]
+        if p["type"] in ("laravel", "custom") and laravel_status(domain)["queue"] else "",
+        rel_dir=str(d.relative_to(WWW)) if WWW in d.parents else p["dir"], php=projects.php_version())
+
+
+def project_confirm(domain, p):
+    """Terapkan jenis proyek pilihan pengguna lalu deploy pertama. Kembalikan pesan error atau None."""
+    det = projects.detect(p["dir"], projects.php_version())
+    f = request.form
+    t, root, want = f.get("type", ""), f.get("root", "").strip().strip("/") or ".", f.get("db", "")
+    version, start = f.get("node_version", "system"), f.get("start", "").strip()
+    env, err = nodeapp.parse_env(f.get("env", ""))
+    if t not in projects.DEPLOYABLE:
+        return "Jenis proyek ini belum bisa dideploy"
+    if root != "." and (not gitdeploy.SUBDIR_RE.match(root) or ".." in root.split("/")):
+        return "Folder publik tidak valid"
+    if want not in ("", "mysql", "pgsql") or (want == "pgsql" and not pgsql.available()):
+        return "Pilihan database tidak valid"
+    if version not in dict(nodeapp.runtimes()):
+        return "Versi Node.js belum terpasang"
+    if "\n" in start or len(start) > 300:
+        return "Perintah start harus satu baris"
+    if err:
+        return err
+    if not any(Path(p["dir"]).iterdir()):
+        return "Folder proyek masih kosong"
+    # folder publik mengikuti jenis yang dipilih (bisa berbeda dari hasil deteksi)
+    root = {"laravel": "public", "ci4": "public", "ci3": ".", "spa": ".", "node": "."}.get(t, root)
+    p.update(type=t, root=root, status="ok", detected=det["label"] if det["type"] == t else projects.TYPES[t],
+             fallback="/index.html" if t == "spa" else None, deny=["application", "system"] if t == "ci3" else [],
+             node_version=version)
+    p.pop("new_site", None)
+    section = "projects"
+    if t == "node":
+        section = "node"
+        n = {"port": nodeapp.free_port({x["port"] for x in cfg.get("node", {}).values()}), "db": None, "version": version,
+             "dir": p["dir"], "start": start or projects.node_start(Path(p["dir"]), det.get("framework")), "env": env,
+             "auto_install": True, "db_auto": False}
+        cfg.setdefault("node", {})[domain] = n
+    else:
+        p["env"] = env if t == "spa" else {}
+    save_config()
+    try:
+        if want:
+            (site_db if want == "mysql" else site_pg)(domain, section)()
+    except (pymysql.MySQLError, pgsql.PGError) as e:
+        flash(f"Database gagal dibuat: {e}", "error")
+    if t == "node":
+        try:
+            node_apply(domain, cfg["node"][domain])
+        except RuntimeError as e:
+            return f"Konfigurasi nginx gagal: {e}"
+        node_deploy(domain)
+    else:
+        project_run(domain)
+    return None
+
+
+def project_action(domain, p, act):
+    """Aksi di halaman proyek. Kembalikan anchor halaman, atau "gone" bila proyek sudah tidak ada."""
+    d = Path(p["dir"])
+    g = cfg.get("git", {}).get(domain)
+    if act == "subdir" and p["status"] == "draft":
+        sub = request.form.get("subdir", "").strip().strip("/")
+        if sub and (not gitdeploy.SUBDIR_RE.match(sub) or ".." in sub.split("/") or not (Path(p["base"]) / sub).is_dir()):
+            flash("Subfolder tidak ditemukan", "error")
+        else:
+            p.update(subdir=sub, dir=str(Path(p["base"]) / sub) if sub else p["base"])
+            save_config()
+        return "deteksi"
+    if act == "confirm" and p["status"] == "draft":
+        if (err := project_confirm(domain, p)):
+            flash(err, "error")
+            return "deteksi"
+        flash(f"Deploy {projects.TYPES[p['type']]} dimulai…", "ok")
+        return "log"
+    if act == "cancel" and p["status"] == "draft":
+        if p.get("new_site"):
+            delete_site(domain, wipe=True)
+        else:
+            proj_cfg().pop(domain)
+            cfg.get("git", {}).pop(domain, None)
+            save_config()
+            if p["source"] in ("git", "zip"):
+                shutil.rmtree(p["base"], ignore_errors=True)
+        flash("Proyek dibatalkan", "ok")
+        return "gone"
+    if act == "fetch" and p["status"] == "draft" and g:
+        gitdeploy.deploy(WWW, domain, g, git_done(domain), None)
+        return None
+    if act == "upload":
+        upload = request.files.get("zip")
+        if p["source"] != "zip" or not upload or not upload.filename.lower().endswith(".zip"):
+            flash("Pilih berkas .zip", "error")
+        elif project_busy(domain):
+            flash("Deploy masih berjalan", "error")
+        elif (err := project_zip(domain, upload, Path(p["base"]))):
+            flash(err, "error")
+        elif p["status"] == "ok":
+            project_deploy(domain)
+            flash("ZIP diekstrak, deploy dimulai…", "ok")
+        return "log" if p["status"] == "ok" else "deteksi"
+    if act == "deploy" and p["status"] == "ok":
+        ok = not project_busy(domain) and project_deploy(domain)
+        flash("Deploy dimulai…" if ok else "Deploy masih berjalan", "ok" if ok else "error")
+        return "log"
+    if act == "git_save" and g:
+        repo, branch = request.form.get("repo", "").strip(), request.form.get("branch", "").strip() or "main"
+        if not gitdeploy.REPO_RE.match(repo) or not gitdeploy.BRANCH_RE.match(branch):
+            flash("URL repo atau branch tidak valid", "error")
+        else:
+            g.update(repo=repo, branch=branch)
+            if p["type"] == "custom":
+                g["post_cmd"] = request.form.get("post_cmd", "").replace("\r\n", "\n").strip()
+            save_config()
+            flash("Pengaturan Git disimpan; berlaku pada deploy berikutnya", "ok")
+        return "git"
+    if act == "secret" and g:
+        g["secret"] = secrets.token_hex(20)
+        save_config()
+        flash("Secret webhook dibuat ulang. Perbarui juga di GitHub.", "ok")
+        return "git"
+    if act == "env_save" and p["type"] in projects.PHP_TYPES and (d / ".env").is_file():
+        (d / ".env").write_text(request.form.get("env_text", "").replace("\r\n", "\n"))
+        fix_owner(d / ".env")
+        if p["type"] == "laravel":
+            subprocess.run(["sudo", "-u", "www-data", projects.PHP, "artisan", "optimize:clear"], cwd=d, capture_output=True)
+        flash(".env disimpan" + (" dan cache konfigurasi Laravel dibersihkan" if p["type"] == "laravel" else ""), "ok")
+        return "env"
+    if act in ("db", "pg") and p["type"] in projects.PHP_TYPES and not (p.get("db") or p.get("pg")):
+        try:
+            creds = (site_db if act == "db" else site_pg)(domain, "projects")()
+        except (pymysql.MySQLError, pgsql.PGError) as e:
+            flash(f"Database gagal dibuat: {e}", "error")
+            return "db"
+        msg = projects.write_db_config(p["type"], d, site_url(domain), creds if act == "db" else None,
+                                       creds if act == "pg" else None)
+        fix_owner(d)
+        flash("Database dibuat" + (f"; {msg}" if msg else ". Masukkan kredensialnya ke konfigurasi aplikasi."), "ok")
+        return "db"
+    if act in ("import_sql", "import_upload") and (p.get("db") or p.get("pg")):
+        if project_busy(domain):
+            flash("Deploy masih berjalan", "error")
+            return "db"
+        bdir = BASE / "db-backups"
+        bdir.mkdir(mode=0o700, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        try:
+            if act == "import_sql":
+                dump = gitdeploy.find_sql_dump(d)
+                if not dump:
+                    raise RuntimeError("Tidak ada berkas .sql di proyek")
+            else:
+                dump = projects.save_sql_upload(request.files.get("sql") or abort(400), bdir / "uploads")
+            # cadangkan isi database sekarang sebelum ditimpa
+            if p.get("pg"):
+                pgsql.dump(p["pg"]["name"], bdir / f"pg-{p['pg']['name']}-{stamp}.sql")
+            else:
+                with open(bdir / f"{p['db']['name']}-{stamp}.sql", "w") as out:
+                    subprocess.run(["mysqldump", p["db"]["name"]], stdout=out)
+            if request.form.get("wipe"):
+                pgsql.wipe(p["pg"]) if p.get("pg") else gitdeploy.wipe_db(p["db"]["name"])
+            pgsql.import_sql(p["pg"], dump) if p.get("pg") else gitdeploy.import_sql(p["db"]["name"], dump)
+            p["db_imported"] = True  # deploy berikutnya tidak menjalankan seeder di atas data hasil import
+            save_config()
+            flash(f"{request.files['sql'].filename if act == 'import_upload' else dump.name} berhasil diimport"
+                  + (" (database dikosongkan dulu)" if request.form.get("wipe") else "")
+                  + f". Cadangan isi sebelumnya: db-backups/…-{stamp}.sql"
+                  + (". Klik Deploy untuk menjalankan migrasi yang belum ada." if p.get("last", {}).get("ok") is False else ""), "ok")
+        except (RuntimeError, pgsql.PGError, OSError, zipfile.BadZipFile) as e:
+            flash(str(e), "error")
+        return "db"
+    if act == "publish":
+        err = publish_conflict(domain)
+        if err:
+            flash(f"Cloudflare: {err}", "error")
+        elif (msg := publish_site(domain)):
+            flash(msg[1], msg[0])
+        return None
+    if act == "release" and p["status"] == "ok":
+        try:
+            project_release(domain)
+        except RuntimeError as e:
+            flash(f"Konfigurasi nginx gagal: {e}", "error")
+        flash(f"Proyek dilepas dari {domain}. Website kembali memakai public_html; folder proyek & database tetap ada.", "ok")
+        return "gone"
+    flash("Aksi tidak dikenal", "error")
+    return None
 
 
 # ---------- email ----------
@@ -1796,6 +2079,18 @@ def restore_job(path, target, overwrite, publish, cleanup):
             node_apply(new, n)
             say(f"Node.js: npm install & start di port {n['port']} (lihat menu Node.js)")
             nodeapp.task(WWW, new, n, ["install", "build"])
+        if m.get("project"):
+            pr = fix(m["project"])
+            pr.pop("new_site", None)
+            if pr.get("db"):
+                pr["db"] = dbmap.get(pr["db"]["name"], pr["db"])
+            if pr.get("pg"):
+                pr["pg"] = pgmap.get(pr["pg"]["name"], pr["pg"])
+            proj_cfg()[new] = pr
+            save_config()
+            if pr.get("status") == "ok" and pr["type"] not in ("node", "custom"):
+                set_vhost(new, project_vhost(new, pr))
+        migrate_projects()  # backup lama (sebelum Deploy Proyek): Node.js/Git didaftarkan sebagai proyek
         if m.get("mail"):
             mail_ready()
             # alamat @domain-lama di forwarder ikut diganti; hash password tetap
@@ -1886,6 +2181,8 @@ def backup_restore():
     flash(f"Restore {m['domain']} → {target or m['domain']} dimulai…", "ok")
     return redirect(url_for("backups") + "#restore")
 
+
+migrate_projects()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=cfg.get("port", 2083))

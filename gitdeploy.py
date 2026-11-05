@@ -180,6 +180,19 @@ def import_sql(dbname, path):
         raise RuntimeError(f"Import {path.name} gagal: {p.stderr.strip()}")
 
 
+def wipe_db(dbname):
+    """Hapus semua tabel & view di database website (sebelum import dump ke database yang sudah terisi sebagian)."""
+    q = ("SELECT CONCAT('DROP ', IF(table_type='VIEW','VIEW','TABLE'), ' IF EXISTS `', table_name, '`;') "
+         f"FROM information_schema.tables WHERE table_schema='{dbname}'")
+    p = subprocess.run(["mysql", "-N", "-e", q], capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"Gagal membaca tabel {dbname}: {p.stderr.strip()}")
+    if p.stdout.strip():
+        p = subprocess.run(["mysql", dbname], input="SET FOREIGN_KEY_CHECKS=0;\n" + p.stdout, capture_output=True, text=True)
+        if p.returncode != 0:
+            raise RuntimeError(f"Gagal mengosongkan {dbname}: {p.stderr.strip()}")
+
+
 def deploy(www, domain, gcfg, on_done=None, make_db=None):
     """Clone / pull repo lalu jalankan perintah setelah deploy. Berjalan di background."""
     lock = _locks.setdefault(domain, threading.Lock())

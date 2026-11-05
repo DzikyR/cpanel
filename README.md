@@ -4,9 +4,9 @@ Panel hosting sederhana ala cPanel untuk server Ubuntu/Debian: **Nginx + PHP-FPM
 
 ## Fitur
 - **Website**: buat/hapus vhost, domain dipilih dari domain aktif di Cloudflare (subdomain + domain), publikasi otomatis lewat Cloudflare Tunnel (cek bentrok DNS sebelum dibuat).
-- **Git Deploy**: tarik website dari GitHub (repo publik / privat dengan deploy key), webhook auto-deploy, database + `.env` dibuat otomatis, impor `database/*.sql` saat deploy pertama, dukungan repo berisi paket `.zip`, queue worker & scheduler Laravel.
+- **Deploy Proyek**: satu menu untuk memasang proyek dari GitHub (publik / privat dengan deploy key, webhook auto-deploy), unggah ZIP, atau folder server. Jenis proyek dikenali otomatis (Laravel, CodeIgniter 3/4, PHP native, Node.js, SPA React/Vue/Vite/Angular, HTML statis), dikonfirmasi pengguna, lalu dijalankan pipeline-nya: composer/npm, `.env` & database otomatis, migrasi, impor `database/*.sql`, folder publik nginx. Antrean build tunggal, queue worker & scheduler Laravel. Bila `composer.lock` mengunci paket yang belum mendukung versi PHP server, panel mencoba memperbarui paket itu dulu, lalu bila perlu memasangnya dengan `--ignore-platform-req=php` (peringatan tampil di log). Dump SQL dari database lokal bisa diunggah di kartu Database proyek (.sql/.sql.gz/.zip, dicadangkan & bisa dikosongkan dulu) untuk aplikasi yang migrasinya tidak lengkap.
 - **Aplikasi (installer sekali klik)**: WordPress, OJS, Moodle, Joomla, Drupal, SLiMS, Laravel, phpMyAdmin — versi resmi terbaru, database & akun admin dibuat otomatis.
-- **Node.js**: aplikasi Node.js per domain (mirip *Setup Node.js App* cPanel): pilih versi Node (sistem atau 18/20/22/24 resmi), service systemd + reverse proxy nginx (WebSocket), environment, database MySQL otomatis, npm install/build/skrip, log, auto-deploy dari Git.
+- **Node.js** (bagian Deploy Proyek): service systemd + reverse proxy nginx (WebSocket), pilihan versi Node (sistem atau 18/20/22/24 resmi), environment, database otomatis, npm install/build/skrip, log.
 - **Backup & Restore**: satu berkas `.tar.gz` per website (file + database + pengaturan panel), jadwal harian/mingguan, restore ke server lain atau domain lain (konfigurasi & URL disesuaikan otomatis).
 - **Database**: MariaDB/MySQL dan PostgreSQL (buat/hapus database & user; aplikasi Node.js bisa langsung dibuatkan database PostgreSQL dengan `DATABASE_URL` otomatis; ikut backup & restore).
 - **Email**: mail server per domain (Postfix + Dovecot): kotak surat dengan kuota, forwarder & catch-all, webmail Roundcube (menu Aplikasi). Email masuk lewat Cloudflare Email Routing + Email Worker (tanpa membuka port), email keluar lewat relay Brevo; MX/SPF/DMARC/DKIM ditulis otomatis ke DNS Cloudflare. Aplikasi di server bisa kirim email lewat `127.0.0.1:587`. Ikut backup & restore.
@@ -45,6 +45,7 @@ cd /opt/localpanel && git pull && systemctl restart localpanel
 | `apps.py` | resep installer aplikasi |
 | `backup.py` | backup/restore (juga dipanggil cron: `backup.py auto`) |
 | `gitdeploy.py` | deploy dari Git |
+| `projects.py` | Deploy Proyek: deteksi jenis proyek & pipeline deploy |
 | `nodeapp.py` | aplikasi Node.js (versi Node, service, proxy) |
 | `cloudflare.py` | API Cloudflare (tunnel & DNS) |
 | `pgsql.py` | database PostgreSQL (buat, hapus, dump, import) |

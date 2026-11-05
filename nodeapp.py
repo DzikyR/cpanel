@@ -7,7 +7,7 @@ Setiap website Node.js:
 Pengaturan disimpan di config.json bagian "node":
   {domain: {"dir", "start", "port", "version", "env": {KEY: VALUE}, "db", "pg", "auto_install"}}
 """
-import json, os, re, secrets, shutil, subprocess, threading, time, urllib.request
+import contextlib, json, os, re, secrets, shutil, subprocess, threading, time, urllib.request
 from pathlib import Path
 
 import psutil
@@ -25,6 +25,20 @@ RESERVED_ENV = {"PORT"}  # diatur panel; nginx meneruskan ke port ini
 
 _locks = {}
 _runtime_lock = threading.Lock()
+# satu build berjalan dalam satu waktu (npm/composer berat; RAM server kecil)
+_build_lock = threading.Lock()
+
+
+@contextlib.contextmanager
+def build_slot(log):
+    if not _build_lock.acquire(blocking=False):
+        log.write("\n⏳ Menunggu proses build proyek lain selesai…\n")
+        log.flush()
+        _build_lock.acquire()
+    try:
+        yield
+    finally:
+        _build_lock.release()
 
 VHOST = """# Dikelola oleh LocalPanel: aplikasi Node.js
 server {{
@@ -396,30 +410,32 @@ def task(www, domain, n, steps, restart=True, on_done=None):
                 if not (app_dir / "package.json").exists():
                     raise RuntimeError(f"package.json tidak ada di {app_dir}")
                 subprocess.run(["chown", "-R", "www-data:www-data", str(site)])
-                for s in steps:
-                    if s == "install":
-                        # devDependencies tetap dipasang: biasanya dibutuhkan untuk build
-                        dev = {"NODE_ENV": "development"}
-                        try:
-                            if not (app_dir / "package-lock.json").exists():
-                                raise RuntimeError
-                            step("npm ci", ["npm", "ci"], extra=dev)
-                        except RuntimeError:
-                            step("npm install", ["npm", "install"], extra=dev)
-                    elif s == "build":
-                        if "build" in scripts(app_dir):
-                            step("npm run build", ["npm", "run", "build"])
-                    elif s.startswith("run:"):
-                        step(f"npm run {s[4:]}", ["npm", "run", s[4:]])
-                    elif s == "migrate":
-                        step("migrasi database (prisma migrate deploy)", ["npx", "--no-install", "prisma", "migrate", "deploy"])
-                    elif s == "seed":
-                        try:
-                            step("isi data awal (prisma db seed)", ["npx", "--no-install", "prisma", "db", "seed"])
-                        except RuntimeError as e:
-                            # seeder gagal tidak menghentikan aplikasi; dicoba lagi pada deploy berikutnya
-                            failed.append("seed")
-                            log.write(f"⚠ {e}; aplikasi tetap dijalankan\n")
+                heavy = any(s in ("install", "build") for s in steps)
+                with build_slot(log) if heavy else contextlib.nullcontext():
+                    for s in steps:
+                        if s == "install":
+                            # devDependencies tetap dipasang: biasanya dibutuhkan untuk build
+                            dev = {"NODE_ENV": "development"}
+                            try:
+                                if not (app_dir / "package-lock.json").exists():
+                                    raise RuntimeError
+                                step("npm ci", ["npm", "ci"], extra=dev)
+                            except RuntimeError:
+                                step("npm install", ["npm", "install"], extra=dev)
+                        elif s == "build":
+                            if "build" in scripts(app_dir):
+                                step("npm run build", ["npm", "run", "build"])
+                        elif s.startswith("run:"):
+                            step(f"npm run {s[4:]}", ["npm", "run", s[4:]])
+                        elif s == "migrate":
+                            step("migrasi database (prisma migrate deploy)", ["npx", "--no-install", "prisma", "migrate", "deploy"])
+                        elif s == "seed":
+                            try:
+                                step("isi data awal (prisma db seed)", ["npx", "--no-install", "prisma", "db", "seed"])
+                            except RuntimeError as e:
+                                # seeder gagal tidak menghentikan aplikasi; dicoba lagi pada deploy berikutnya
+                                failed.append("seed")
+                                log.write(f"⚠ {e}; aplikasi tetap dijalankan\n")
                 if restart:
                     log.write("\n$ restart aplikasi\n")
                     rc, out = control(domain, "restart")
