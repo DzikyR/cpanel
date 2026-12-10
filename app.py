@@ -1026,15 +1026,13 @@ def node_prepare(domain):
 
 
 def node_deploy(domain, base=("install", "build")):
-    """npm install + build, migrasi Prisma, seeder (sekali), lalu restart. False bila proses lain berjalan."""
+    """npm install, migrasi Prisma, seeder (sekali), build, lalu restart. False bila proses lain berjalan."""
     n = cfg["node"][domain]
     info, msgs = node_prepare(domain)
-    steps = list(base)
-    if info["prisma"] and info["migrations"] and (n.get("pg") or n.get("db")):
-        steps.append("migrate")
-    seed = info["prisma"] and info["seed"] and not n.get("seeded") and (n.get("pg") or n.get("db"))
-    if seed:
-        steps.append("seed")
+    migrate = bool(info["prisma"] and info["migrations"] and (n.get("pg") or n.get("db")))
+    seed = bool(info["prisma"] and info["seed"] and not n.get("seeded") and (n.get("pg") or n.get("db")))
+    # migrasi & seeder sebelum build: Next.js dkk. membaca database saat prerender
+    steps = nodeapp.deploy_steps(base, migrate, seed)
 
     def done(ok, failed):
         if ok and seed and "seed" not in failed:

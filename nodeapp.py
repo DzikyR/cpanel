@@ -371,6 +371,36 @@ def remove(domain):
 
 
 # ---------- npm ----------
+def deploy_steps(base, migrate=False, seed=False):
+    """Urutan langkah deploy. Migrasi & seeder dijalankan SEBELUM build: framework seperti Next.js
+    membaca database saat prerender, sehingga build pada database kosong gagal (tabel belum ada)."""
+    steps = list(base)
+    db = (["migrate"] if migrate else []) + (["seed"] if seed else [])
+    at = steps.index("install") + 1 if "install" in steps else 0
+    return steps[:at] + db + steps[at:]
+
+
+# Pola log build yang menandakan database belum siap (tabel belum dimigrasi / tidak terhubung)
+DB_HINTS = [
+    (re.compile(r'P2021|TableDoesNotExist|relation "[^"]+" does not exist|does not exist in the current database|'
+                r"Table '[^']+' doesn't exist|ER_NO_SUCH_TABLE|no such table"),
+     "Tabel database belum ada saat build. Pastikan database terhubung ke aplikasi ini dan migrasinya jalan "
+     "(LocalPanel menjalankan `prisma migrate deploy` sebelum build bila repo punya prisma/migrations). "
+     "Untuk ORM lain, jalankan skrip migrasinya (menu Node.js → npm run … → Jalankan) lalu klik 'npm install + build' lagi."),
+    (re.compile(r"P1001|P1000|ECONNREFUSED|password authentication failed|Can't reach database server|"
+                r'database "[^"]+" does not exist|P1003'),
+     "Build tidak bisa terhubung ke database. Periksa DATABASE_URL di environment aplikasi dan database yang terhubung."),
+]
+
+
+def build_hint(text):
+    """Petunjuk singkat untuk kegagalan build yang dikenal (dari isi log), atau None."""
+    for rx, hint in DB_HINTS:
+        if rx.search(text or ""):
+            return hint
+    return None
+
+
 def is_running(domain):
     lock = _locks.get(domain)
     return bool(lock and lock.locked())
@@ -424,7 +454,14 @@ def task(www, domain, n, steps, restart=True, on_done=None):
                                 step("npm install", ["npm", "install"], extra=dev)
                         elif s == "build":
                             if "build" in scripts(app_dir):
-                                step("npm run build", ["npm", "run", "build"])
+                                try:
+                                    step("npm run build", ["npm", "run", "build"])
+                                except RuntimeError:
+                                    log.flush()
+                                    hint = build_hint(log_path(domain).read_text(errors="replace")[-200_000:])
+                                    if hint:
+                                        log.write(f"\n💡 {hint}\n")
+                                    raise
                         elif s.startswith("run:"):
                             step(f"npm run {s[4:]}", ["npm", "run", s[4:]])
                         elif s == "migrate":

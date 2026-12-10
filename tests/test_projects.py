@@ -4,6 +4,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import projects  # noqa: E402
+import nodeapp  # noqa: E402
 
 
 def make(files):
@@ -218,6 +219,23 @@ class Zip(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             projects.extract_zip(self._zip({"../evil.php": "x", "a/b.php": "y"}), Path(tempfile.mkdtemp()))
 
+
+
+
+class NodeDeployOrder(unittest.TestCase):
+    def test_migrate_and_seed_before_build(self):
+        self.assertEqual(nodeapp.deploy_steps(("install", "build"), True, True), ["install", "migrate", "seed", "build"])
+        self.assertEqual(nodeapp.deploy_steps(("install", "build"), True, False), ["install", "migrate", "build"])
+        self.assertEqual(nodeapp.deploy_steps(("install", "build")), ["install", "build"])
+        self.assertEqual(nodeapp.deploy_steps(["install"], True), ["install", "migrate"])
+        self.assertEqual(nodeapp.deploy_steps(["build"], True), ["migrate", "build"])
+
+    def test_build_hint(self):
+        prisma = "Invalid `prisma.contentText.findMany()` invocation:\n\nThe table `public.content_texts` does not exist in the current database.\n  code: 'P2021'"
+        self.assertIn("Tabel database belum ada", nodeapp.build_hint(prisma))
+        self.assertIn("Tabel database belum ada", nodeapp.build_hint('error: relation "users" does not exist'))
+        self.assertIn("terhubung ke database", nodeapp.build_hint("P1001: Can't reach database server at `x`"))
+        self.assertIsNone(nodeapp.build_hint("Type error: Property 'x' does not exist on type 'Y'"))
 
 if __name__ == "__main__":
     unittest.main()
